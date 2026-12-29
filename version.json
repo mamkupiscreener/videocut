@@ -1,11 +1,11 @@
 {
- "version": 5,
- "size": 104761911,
- "sha256": "9d0c4acb98fabc1dfbc3898f090f6bfde231d4d9c39a45a83a5e4a4ae3bbed24",
+ "version": 6,
+ "size": 104772847,
+ "sha256": "03ab13cb0eafd223e464f1fc87285156f1c625e74caf758576959a2fcd477fb2",
  "parts": [
-  "VideoCut-5.1",
-  "VideoCut-5.2",
-  "VideoCut-5.3"
+  "VideoCut-6.1",
+  "VideoCut-6.2",
+  "VideoCut-6.3"
  ],
- "news": "сразу на YouTube, последний повтор NVIDIA, обновление по кнопке"
+ "news": "кольцо с процентами и сколько осталось, картинка больше не чернеет в конце видео"
 }
