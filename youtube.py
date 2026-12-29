@@ -105,6 +105,7 @@ def _header(reply, name):
 class Uploader(QObject):
     """Очередь загрузок. Все видео отправляются с доступом «только для меня»."""
     progress = Signal(str, int)  # название, проценты
+    part = Signal(float)  # то же точнее, от 0 до 1
     message = Signal(str)
     done = Signal(str, str, str, str)  # название, ссылка, канал, доступ
     failed = Signal(str, str, str, str)  # название, причина, файл, его временная папка
@@ -354,6 +355,7 @@ class Uploader(QObject):
         if self.job and total > 0:  # в конце Qt присылает ещё и пустой сигнал 0/0
             part = (self.job["offset"] + sent) / max(1, self.job["size"])
             self.progress.emit(self.job["title"], min(99, int(part * 100)))
+            self.part.emit(min(0.999, part))
 
     def _retry(self, reason):
         job = self.job

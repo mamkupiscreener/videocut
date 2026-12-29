@@ -9,7 +9,7 @@ import sys
 from PySide6.QtCore import QObject, QTimer, QUrl, Signal
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
-VERSION = 5
+VERSION = 6
 # version.json и куски программы: у GitHub один файл не может быть больше 100 МБ
 SOURCE = "https://raw.githubusercontent.com/mamkupiscreener/videocut/files/"
 

@@ -24,6 +24,7 @@ import youtube
 from cropview import FULL, CropView
 from project import MIN, Project
 from timeline import Timeline
+from workview import WorkView
 from ytdialog import YouTubeDialog
 
 VIDEO_FILTER = ("Видео (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.ts *.mts *.m2ts "
@@ -114,6 +115,11 @@ class Window(QMainWindow):
         self.clean = {}  # ключевые кадры, с которых можно клеить без пересжатия
         self.free_zone = None  # вырезанное место, которое попросили проиграть
         self.at_end = False
+        self.work_open = False  # показан экран с кольцом вместо видео
+        self.shown_job = None  # какая загрузка на нём сейчас
+        self.stumbles = []  # когда плеер спотыкался о файл
+        self.peek = False  # показан кадр чуть раньше, чем стоит ползунок: на его месте битое
+        self.resume = None  # на какое время вернуться, пока файл открывается в плеере заново
         self.direct = None  # временная папка, если монтируем сразу для YouTube
         self.uploader = youtube.Uploader(youtube.Account(), self)
         self.settings = QSettings(os.path.join(os.path.dirname(self.uploader.account.path),
@@ -176,9 +182,13 @@ class Window(QMainWindow):
             hole.addSpacing(6)
         hole.addStretch()
         self.screen = QStackedWidget()
-        self.screen.setMinimumHeight(170)
+        self.screen.setMinimumHeight(200)
         self.screen.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        for w in (self.empty, self.video, self.crop_view):
+        self.cancel_btn = self.button("Отмена", self.cancel_work)
+        self.hide_btn = self.button("Свернуть", self.close_work,
+                                    "Загрузка продолжится, а ты можешь монтировать дальше")
+        self.work = WorkView(self.cancel_btn, self.hide_btn)
+        for w in (self.empty, self.video, self.crop_view, self.work):
             self.screen.addWidget(w)
 
         self.player = QMediaPlayer(self)
@@ -193,8 +203,7 @@ class Window(QMainWindow):
         self.player.positionChanged.connect(self.on_position)
         self.player.mediaStatusChanged.connect(self.on_media)
         self.player.playbackStateChanged.connect(self.on_state)
-        self.player.errorOccurred.connect(
-            lambda _, msg: self.status.setText(f"Плеер не смог показать файл: {msg}"))
+        self.player.errorOccurred.connect(self.on_player_error)
         self.ticker = QTimer(self)
         self.ticker.setInterval(15)
         self.ticker.timeout.connect(self.on_tick)
@@ -283,7 +292,7 @@ class Window(QMainWindow):
                     row(self.start_btn, self.end_btn, None))
 
     def _make_picture_card(self):
-        self.crop_btn = self.button("Обрезать картинку", self.show_crop,
+        self.crop_btn = self.button("Обрезать картинку", self.toggle_crop,
                                     "Тяни рамку за края и углы. Нажми ещё раз, чтобы увидеть результат (C)")
         self.crop_btn.setCheckable(True)
         self.ratio = QComboBox()
@@ -322,9 +331,6 @@ class Window(QMainWindow):
             "ближайшему ключевому кадру. Ускорение и обрезка картинки без пересжатия невозможны.")
         self.exact_check.clicked.connect(self.on_exact)
         self.result = label("", "dim")
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 100)
-        self.cancel_btn = self.button("Отмена", self.cancel)
 
         self.yt_check = QCheckBox("После сохранения залить и на YouTube")
         self.yt_check.setFocusPolicy(Qt.NoFocus)
@@ -343,7 +349,8 @@ class Window(QMainWindow):
         self.yt_label.setWordWrap(True)
         self.uploader.changed.connect(self.on_yt_changed)
         self.uploader.progress.connect(self.on_yt_progress)
-        self.uploader.message.connect(self.yt_label.setText)
+        self.uploader.part.connect(lambda part: self.proc or self.work.advance(part))
+        self.uploader.message.connect(self.on_yt_message)
         self.uploader.done.connect(self.on_yt_done)
         self.uploader.failed.connect(self.on_yt_failed)
         self.uploader.signed.connect(self.on_yt_signed)
@@ -352,9 +359,6 @@ class Window(QMainWindow):
         names.addWidget(self.name, 1)
         for w in (self.ext, self.save_btn, self.save_as_btn, self.now_btn):
             names.addWidget(w)
-        work = QHBoxLayout()
-        work.addWidget(self.progress, 1)
-        work.addWidget(self.cancel_btn)
         self.yt_row = QWidget()
         up = QHBoxLayout(self.yt_row)
         up.setContentsMargins(0, 0, 0, 0)
@@ -362,7 +366,7 @@ class Window(QMainWindow):
         up.addWidget(self.yt_progress)
         up.addWidget(self.yt_cancel)
         return card(names, row(self.exact_check, 14, self.yt_check, self.yt_btn, None, self.result),
-                    work, self.yt_row)
+                    self.yt_row)
 
     def _make_shortcuts(self):
         now = self.timeline
@@ -427,6 +431,8 @@ class Window(QMainWindow):
             QMessageBox.warning(self, "Не открылось", f"{os.path.basename(path)}\n{e}")
             return
         self.info = info
+        self.work_open = False
+        self.stumbles, self.resume, self.peek = [], None, False
         if replay.is_replay(path):
             self.settings.setValue("replays", os.path.dirname(os.path.dirname(os.path.abspath(path))))
         self.project = Project(info.duration, self.keyframe)
@@ -476,6 +482,66 @@ class Window(QMainWindow):
     def on_media(self, status):
         if status in (QMediaPlayer.LoadedMedia, QMediaPlayer.BufferedMedia):
             self.apply_audio()
+            if self.resume is not None:
+                self.timeline.pos, self.resume = self.resume, None
+                self.player.setPosition(round(self.timeline.pos * 1000))
+        elif status == QMediaPlayer.EndOfMedia:
+            self.at_end = True
+            self.timeline.pos = self.info.duration
+            QTimer.singleShot(0, self.rest_at_end)
+        elif status == QMediaPlayer.InvalidMedia:
+            self.resume = None
+
+    def on_player_error(self, _, message):
+        """Повторы бывают с битыми местами: плеер на них давится и может показать черноту."""
+        now = time.monotonic()
+        self.stumbles = [t for t in self.stumbles if now - t < 10] + [now]
+        if len(self.stumbles) == 1:
+            QTimer.singleShot(300, self.redraw)
+        elif len(self.stumbles) == 2:
+            QTimer.singleShot(300, self.reopen)
+        elif not self.proc:
+            self.status.setText(f"Плеер спотыкается об это видео ({self.info.codec if self.info else '?'}): "
+                                f"{message}. На сохранение это не влияет")
+
+    def show_at(self, t):
+        """Перематывает плеер. На самом краю кадра уже нет, поэтому показываем последний."""
+        self.player.setPosition(round(max(0, min(t, self.info.duration - 1.5 / self.info.fps)) * 1000))
+
+    def redraw(self, back=0.0):
+        """Просит плеер заново показать кадр, на котором он стоит, или целый кадр чуть раньше."""
+        if self.info and self.resume is None and self.player.playbackState() != QMediaPlayer.PlayingState:
+            self.peek = True  # ползунок пусть стоит, где стоял
+            if self.player.playbackState() == QMediaPlayer.StoppedState:
+                self.player.pause()  # прыгает в начало
+            self.show_at(self.timeline.pos - back)
+            self.peek = back > 0
+            if back < 4:
+                QTimer.singleShot(1500, lambda: self.check_picture(back))
+
+    def check_picture(self, back):
+        if (self.screen.currentWidget() is self.video
+                and not self.video.videoSink().videoFrame().isValid()):
+            self.redraw(back * 2 or 0.5)
+
+    def rest_at_end(self):
+        """Доиграв файл, плеер гасит картинку. Возвращаем последний кадр."""
+        if self.at_end and self.player.playbackState() == QMediaPlayer.StoppedState:
+            self.redraw()
+
+    def reopen(self):
+        """Открывает тот же файл в плеере заново, на том же месте."""
+        if not self.info or self.resume is not None:
+            return
+        pos = self.timeline.pos
+        playing = self.player.playbackState() == QMediaPlayer.PlayingState
+        self.player.setSource(QUrl())  # при этом плеер ещё раз сообщает о старом файле
+        self.timeline.pos = self.resume = pos
+        self.player.setSource(QUrl.fromLocalFile(self.info.path))
+        if playing:
+            self.player.play()
+        else:
+            self.player.pause()
 
     def on_state(self, state):
         playing = state == QMediaPlayer.PlayingState
@@ -486,8 +552,10 @@ class Window(QMainWindow):
             self.ticker.stop()
 
     def on_position(self, ms):
-        if not self.timeline.drag and self.player.playbackState() != QMediaPlayer.PlayingState:
-            self.timeline.pos = min(ms / 1000, self.timeline.duration)
+        if (not self.timeline.drag and self.resume is None and not self.peek
+                and self.player.playbackState() != QMediaPlayer.PlayingState):
+            if not self.info or abs(ms / 1000 - self.timeline.pos) > 2 / self.info.fps:
+                self.timeline.pos = min(ms / 1000, self.timeline.duration)
             self.refresh_time()
 
     def zone(self, t):
@@ -503,7 +571,8 @@ class Window(QMainWindow):
 
     def on_tick(self):
         """При проигрывании пропускает вырезанное и ускоряет ускоренное."""
-        if self.timeline.drag or self.player.playbackState() != QMediaPlayer.PlayingState:
+        if (self.timeline.drag or self.resume is not None
+                or self.player.playbackState() != QMediaPlayer.PlayingState):
             return
         t = self.player.position() / 1000
         place, rate = self.zone(t)
@@ -534,24 +603,28 @@ class Window(QMainWindow):
             self.player.setActiveAudioTrack(chosen[0])
 
     def toggle(self):
-        if not self.info:
+        if not self.info or self.proc:
             return
+        self.close_work()
         if self.player.playbackState() == QMediaPlayer.PlayingState:
             self.player.pause()
             return
         if self.at_end and self.project.pieces():  # доиграли до конца, начинаем сначала
             self.seek(self.project.pieces()[0][0])
+        elif self.peek:
+            self.seek(self.timeline.pos)
         place, rate = self.zone(self.timeline.pos)
         self.free_zone = place if rate == 0 else None  # вырезанное можно проиграть, встав в него
         self.player.play()
 
     def seek(self, t):
-        if self.info:
-            self.at_end = False
+        if self.info and not self.proc:
+            self.close_work()
+            self.at_end = self.peek = False
             self.timeline.pos = min(max(0.0, t), self.info.duration)
             place, rate = self.zone(self.timeline.pos)
             self.free_zone = place if rate == 0 else None
-            self.player.setPosition(round(self.timeline.pos * 1000))
+            self.show_at(self.timeline.pos)
             self.refresh_time()
 
     def step(self, dt):
@@ -607,6 +680,7 @@ class Window(QMainWindow):
 
     def undo_last(self):
         if self.undo and not self.proc:
+            self.close_work()
             self.put_back(self.undo.pop())
             self.timeline.sel = None
             self.status.setText("Отменил")
@@ -616,6 +690,7 @@ class Window(QMainWindow):
         """Выполняет правку, если после неё от видео хоть что-то останется."""
         if not self.info or self.proc:
             return False
+        self.close_work()
         before = self.snapshot()
         try:
             text = action()
@@ -754,17 +829,25 @@ class Window(QMainWindow):
     def cropped(self):
         return not self.crop_view.is_full()
 
+    def toggle_crop(self):
+        self.work_open = self.work_open and self.proc is not None
+        self.show_crop()
+
     def show_crop(self):
-        """Рамка, предпросмотр обрезанного или обычный плеер, если обрезки нет."""
+        """Ход работы, рамка, предпросмотр обрезанного или обычный плеер, если обрезки нет."""
         view = self.crop_view
         view.editing = self.crop_btn.isChecked()
-        self.screen.setCurrentWidget(self.empty if not self.info else view
-                                     if view.editing or self.cropped() else self.video)
+        page = (self.empty if not self.info else self.work if self.work_open else view
+                if view.editing or self.cropped() else self.video)
+        if page is self.video and self.screen.currentWidget() is not page:
+            QTimer.singleShot(0, self.redraw)  # после возвращения кадр может не нарисоваться сам
+        self.screen.setCurrentWidget(page)
         view.set_frame(self.video.videoSink().videoFrame())
         view.update()
         self.refresh()
 
     def on_ratio(self):
+        self.close_work()
         before = self.snapshot()[:3] + (0,)
         if not self.crop_btn.isChecked():
             self.crop_btn.setChecked(True)
@@ -828,8 +911,27 @@ class Window(QMainWindow):
         self.undo_btn.setEnabled(free and bool(self.undo))
         self.open_btn.setEnabled(not busy)
         self.replay_btn.setEnabled(not busy)
-        self.progress.setVisible(busy)
-        self.cancel_btn.setVisible(busy)
+        self.show_yt_row()
+
+    # --- экран «идёт работа» ---
+    def open_work(self, title, step="", can_hide=True):
+        self.work_open = True
+        self.work.start(title, step)
+        self.cancel_btn.setVisible(True)
+        self.hide_btn.setVisible(can_hide)
+        self.hide_btn.setText("Свернуть")
+        self.show_crop()
+
+    def close_work(self):
+        if self.work_open and not self.proc:
+            self.work_open = False
+            self.show_crop()
+
+    def cancel_work(self):
+        if self.proc:
+            self.cancel()
+        else:
+            self.cancel_upload()
 
     # --- YouTube ---
     def setup_youtube(self):
@@ -851,17 +953,41 @@ class Window(QMainWindow):
         self.yt_cancel.setVisible(up.busy())
         if not up.busy() and "<a" not in self.yt_label.text():
             self.yt_label.setText("")
-        self.yt_row.setVisible(up.busy() or bool(self.yt_label.text()))
+        if up.job is None:
+            self.shown_job = None
+        self.show_yt_row()
+
+    def show_yt_row(self):
+        """Строка загрузки внизу нужна, пока большой экран свёрнут."""
+        self.yt_row.setVisible(not self.work_open
+                               and (self.uploader.busy() or bool(self.yt_label.text())))
+
+    def on_yt_message(self, text):
+        self.yt_label.setText(text)
+        if self.work_open and not self.proc:
+            self.work.say(text[:1].lower() + text[1:])
 
     def on_yt_progress(self, title, percent):
+        if self.shown_job is not self.uploader.job:
+            self.shown_job = self.uploader.job
+            if self.work_open and not self.proc:
+                self.open_work("Выкладываю на YouTube", "Шаг 2 из 2")
         self.yt_progress.setValue(percent)
         more = f" (ещё в очереди: {len(self.uploader.queue)})" if self.uploader.queue else ""
         self.yt_label.setText(f"Гружу на YouTube: {html.escape(title)}{more}")
 
     def on_yt_done(self, title, url, channel, privacy):
         where = f" на канал «{html.escape(channel)}»" if channel else ""
-        self.yt_label.setText(f'Залито{where}: <a href="{url}">{html.escape(title)}</a>')
-        self.yt_row.setVisible(True)
+        link = f'<a href="{url}">{html.escape(title)}</a>'
+        self.yt_label.setText(f"Залито{where}: {link}")
+        self.status.setText("")  # там было «программу пока не закрывай»
+        if self.work_open and not self.proc and not self.uploader.queue:
+            self.open_work("Готово, видео на YouTube")
+            self.work.finish("Готово, видео на YouTube", f"{link}<br>Доступ только для тебя"
+                             if privacy == "private" else link)
+            self.cancel_btn.setVisible(False)
+            self.hide_btn.setText("Вернуться к видео")
+        self.show_yt_row()
         if privacy != "private":
             QMessageBox.warning(self, "Проверь доступ", "YouTube не подтвердил, что видео "
                                 f"доступно только тебе (ответ: {privacy or 'пусто'}). "
@@ -870,6 +996,7 @@ class Window(QMainWindow):
     def on_yt_failed(self, title, reason, path, folder):
         self.yt_label.setText("")
         self.on_yt_changed()
+        self.close_work()
         if not folder:
             QMessageBox.warning(self, "Не загрузилось на YouTube",
                                 f"{title}\n{reason}\n\nСам файл сохранён на компьютере.")
@@ -877,7 +1004,7 @@ class Window(QMainWindow):
         while True:
             choice = self.ask_failed(title, reason)
             if choice == "again":
-                self.uploader.add(path, title, folder)
+                self.begin_upload(path, title, folder)
                 return
             if choice == "keep":
                 start = os.path.dirname(self.info.path) if self.info else ""
@@ -906,12 +1033,18 @@ class Window(QMainWindow):
         box.exec()
         return buttons.get(box.clickedButton(), "again")
 
+    def begin_upload(self, path, title, folder=""):
+        self.shown_job = None
+        self.open_work("Выкладываю на YouTube", "Шаг 2 из 2")
+        self.uploader.add(path, title, folder)
+
     def cancel_upload(self):
         if self.uploader.temporary() and QMessageBox.question(
                 self, "Отменить загрузку?", "Смонтированного видео на компьютере нет, "
                 "после отмены его придётся монтировать заново. Отменить?") != QMessageBox.Yes:
             return
         self.uploader.cancel()
+        self.close_work()
 
     def upload_now(self):
         """Монтирует во временную папку и выкладывает. Папка удаляется сама после загрузки."""
@@ -949,7 +1082,8 @@ class Window(QMainWindow):
     def on_yt_signed(self, ok, reason):
         if not ok and QApplication.activeModalWidget() is None:
             self.yt_label.setText(f"{reason}: кнопка «Настроить YouTube…»")
-            self.yt_row.setVisible(True)
+            self.close_work()
+            self.show_yt_row()
 
     # --- обновление ---
     def update_app(self):
@@ -1077,9 +1211,11 @@ class Window(QMainWindow):
         self.total = max(0.001, sum(seconds for _, seconds in self.todo))
         self.ready = 0.0
         self.cancelled = False
-        self.progress.setValue(0)
         lost = self.info.subs and len(self.project.pieces()) > 1
         self.status.setText(("Монтирую для YouTube…" if direct else "Сохраняю…") + (" Субтитры в видео из нескольких кусков не попадут." if lost else ""))
+        two = bool(direct) or self.yt_check.isChecked()
+        self.open_work("Монтирую видео" if two else "Сохраняю видео", "Шаг 1 из 2" if two else "",
+                       can_hide=False)
         self.run_next()
         self.refresh()
 
@@ -1098,7 +1234,7 @@ class Window(QMainWindow):
             key, _, value = line.partition("=")
             if key == "out_time_us" and value.lstrip("-").isdigit():
                 done = self.ready + min(self.doing, max(0, int(value) / 1e6))
-                self.progress.setValue(min(100, int(done / self.total * 100)))
+                self.work.advance(done / self.total)
 
     def on_stderr(self):
         self.errors += bytes(self.proc.readAllStandardError()).decode(errors="replace")
@@ -1128,6 +1264,7 @@ class Window(QMainWindow):
             self.run_next()
             return
         self.sweep()
+        self.work_open = False
         try:
             if ok:
                 os.replace(self.tmp, self.out)
@@ -1138,12 +1275,12 @@ class Window(QMainWindow):
         if ok and self.direct:
             self.status.setText("Смонтировал и выкладываю на YouTube, доступ только для тебя. "
                                 "Программу пока не закрывай")
-            self.uploader.add(self.out, self.title, self.direct)
-            self.direct = None
+            folder, self.direct = self.direct, None
+            self.begin_upload(self.out, self.title, folder)
         elif ok:
             self.status.setText(f"Готово: {self.out}")
             if self.yt_check.isChecked():
-                self.uploader.add(self.out, os.path.splitext(os.path.basename(self.out))[0])
+                self.begin_upload(self.out, os.path.splitext(os.path.basename(self.out))[0])
                 if not self.uploader.account.signed_in:
                     self.on_yt_signed(False, "Видео ждёт входа в YouTube")
         elif self.cancelled:
@@ -1151,7 +1288,7 @@ class Window(QMainWindow):
         else:
             self.status.setText("Не сохранилось")
         self.drop_direct()
-        self.refresh()
+        self.show_crop()
         if not ok and not self.cancelled:
             QMessageBox.critical(self, "Не сохранилось", self.errors[-1500:] or f"ffmpeg: код {code}")
 

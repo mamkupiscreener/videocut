@@ -7,6 +7,7 @@ from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPalette, QPen,
 BG, PANEL, RAISED, LINE = "#14161b", "#1d2027", "#2a2e38", "#343946"
 TEXT, DIM = "#e9ebf1", "#98a0b3"
 BLUE, YELLOW, RED, VIOLET = "#4c8dff", "#ffb020", "#f0525a", "#9b6bff"
+GREEN = "#3ecf7a"
 
 QSS = f"""
 * {{ font-size: 13px; }}

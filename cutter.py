@@ -20,6 +20,7 @@ class MediaInfo:
     rate: str  # частота кадров для пересжатого видео, дробью
     subs: bool
     audio: list = field(default_factory=list)  # подписи звуковых дорожек
+    codec: str = ""
 
 
 def _bits(stream):
@@ -56,7 +57,8 @@ def probe(path):
         return MediaInfo(path, duration, float(v.average_rate or 25), "mov" in fmt,
                          fmt[0] in ("mpegts", "mpeg"), fmt[0] == "asf",
                          bool(v.codec_context.has_b_frames),
-                         _bits(v) > 8, _rate(v), bool(c.streams.subtitles), audio)
+                         _bits(v) > 8, _rate(v), bool(c.streams.subtitles), audio,
+                         v.codec_context.name)
 
 
 def _scan(path, t):
