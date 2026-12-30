@@ -1,3 +1,4 @@
+import ctypes
 import html
 import os
 import re
@@ -120,6 +121,8 @@ class Window(QMainWindow):
         self.stumbles = []  # когда плеер спотыкался о файл
         self.peek = False  # показан кадр чуть раньше, чем стоит ползунок: на его месте битое
         self.resume = None  # на какое время вернуться, пока файл открывается в плеере заново
+        self.gpu = False  # монтирует ли сейчас видеокарта
+        self.gpu_note = ""  # почему она не взялась
         self.direct = None  # временная папка, если монтируем сразу для YouTube
         self.uploader = youtube.Uploader(youtube.Account(), self)
         self.settings = QSettings(os.path.join(os.path.dirname(self.uploader.account.path),
@@ -1185,9 +1188,11 @@ class Window(QMainWindow):
             return cutter.build_join_commands(self.info, pieces, tracks, self.tmp, self.folder)
         crop = self.crop_view.crop.getRect() if self.cropped() else None
         if len(pieces) == 1 and rate == 1:
-            return [(cutter.build_exact_command(self.info, start, end, tracks, crop, self.tmp),
+            return [(cutter.build_exact_command(self.info, start, end, tracks, crop, self.tmp,
+                                                self.gpu),
                      end - start)]
-        return [(cutter.build_montage_command(self.info, pieces, tracks, crop, self.tmp), p.length())]
+        return [(cutter.build_montage_command(self.info, pieces, tracks, crop, self.tmp, self.gpu),
+                 p.length())]
 
     def export(self, out, direct=None):
         """direct — временная папка, в которой лежит out, если видео нужно только для YouTube."""
@@ -1200,6 +1205,7 @@ class Window(QMainWindow):
             return
         root, ext = os.path.splitext(os.path.abspath(out))
         self.out, self.tmp, self.folder, self.direct = out, f"{root}.part{ext}", None, direct
+        self.gpu, self.gpu_note = self.project.exact() and cutter.can_gpu(ext), ""
         try:
             self.todo = self.commands()
         except Exception as e:
@@ -1208,12 +1214,16 @@ class Window(QMainWindow):
             QMessageBox.critical(self, "Не сохранилось", str(e))
             return
         self.player.pause()
-        self.total = max(0.001, sum(seconds for _, seconds in self.todo))
-        self.ready = 0.0
         self.cancelled = False
         lost = self.info.subs and len(self.project.pieces()) > 1
-        self.status.setText(("Монтирую для YouTube…" if direct else "Сохраняю…") + (" Субтитры в видео из нескольких кусков не попадут." if lost else ""))
-        two = bool(direct) or self.yt_check.isChecked()
+        self.status.setText(("Монтирую для YouTube" if direct else "Сохраняю")
+                            + (" на видеокарте…" if self.gpu else "…") + (" Субтитры в видео из нескольких кусков не попадут." if lost else ""))
+        self.begin_work()
+
+    def begin_work(self):
+        self.total = max(0.001, sum(seconds for _, seconds in self.todo))
+        self.ready = 0.0
+        two = bool(self.direct) or self.yt_check.isChecked()
         self.open_work("Монтирую видео" if two else "Сохраняю видео", "Шаг 1 из 2" if two else "",
                        can_hide=False)
         self.run_next()
@@ -1227,7 +1237,18 @@ class Window(QMainWindow):
         self.proc.readyReadStandardError.connect(self.on_stderr)
         self.proc.finished.connect(self.on_finished)
         self.proc.errorOccurred.connect(self.on_proc_error)
+        self.proc.started.connect(self.step_aside)
         self.proc.start(cmd[0], cmd[1:])
+
+    def step_aside(self):
+        """Просит Windows сначала обслуживать другие программы, а монтаж по остатку."""
+        if sys.platform == "win32":
+            kernel = ctypes.WinDLL("kernel32")
+            kernel.OpenProcess.restype = ctypes.c_void_p
+            handle = kernel.OpenProcess(0x0200, False, self.proc.processId())  # право менять приоритет
+            if handle:
+                kernel.SetPriorityClass(ctypes.c_void_p(handle), 0x4000)  # ниже обычного
+                kernel.CloseHandle(ctypes.c_void_p(handle))
 
     def on_progress(self):
         for line in bytes(self.proc.readAllStandardOutput()).decode(errors="replace").splitlines():
@@ -1263,6 +1284,14 @@ class Window(QMainWindow):
             self.ready += self.doing
             self.run_next()
             return
+        if not ok and not self.cancelled and self.gpu and "No space left" not in self.errors:
+            self.gpu = False  # видеокарта не взялась, делаем то же самое процессором
+            reason = cutter.gpu_trouble(self.errors)
+            self.gpu_note = f"Видеокарта не взялась: {reason}" if reason else ""
+            self.status.setText((f"{self.gpu_note}. " if reason else "") + "Монтирую процессором…")
+            self.todo = self.commands()
+            self.begin_work()
+            return
         self.sweep()
         self.work_open = False
         try:
@@ -1287,6 +1316,8 @@ class Window(QMainWindow):
             self.status.setText("Отменено")
         else:
             self.status.setText("Не сохранилось")
+        if ok and self.gpu_note:
+            self.status.setText(f"{self.status.text()}. {self.gpu_note}")
         self.drop_direct()
         self.show_crop()
         if not ok and not self.cancelled:

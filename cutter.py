@@ -1,6 +1,7 @@
 """Анализ файла и команды для ffmpeg: копирование без потерь и точный монтаж."""
 import math
 import os
+import re
 from dataclasses import dataclass, field
 
 import av
@@ -21,6 +22,7 @@ class MediaInfo:
     subs: bool
     audio: list = field(default_factory=list)  # подписи звуковых дорожек
     codec: str = ""
+    side: int = 0  # большая сторона кадра в точках
 
 
 def _bits(stream):
@@ -58,7 +60,7 @@ def probe(path):
                          fmt[0] in ("mpegts", "mpeg"), fmt[0] == "asf",
                          bool(v.codec_context.has_b_frames),
                          _bits(v) > 8, _rate(v), bool(c.streams.subtitles), audio,
-                         v.codec_context.name)
+                         v.codec_context.name, max(v.codec_context.width, v.codec_context.height))
 
 
 def _scan(path, t):
@@ -202,7 +204,43 @@ def exact_ext(ext):
     return ext if ext.lower() in KEEP_EXT else ".mp4"
 
 
-def _video_args(info, ext):
+def can_gpu(ext):
+    """VP9 видеокарты NVIDIA сжимать не умеют."""
+    return ext.lower() != ".webm"
+
+
+def _input_args(gpu):
+    """Видеокарта и распаковывает исходник, иначе этим занят процессор."""
+    return ["-hwaccel", "cuda"] if gpu else []
+
+
+def _gpu_args(info, ext):
+    quality = ["-preset", "p6", "-tune", "hq", "-rc", "vbr", "-cq", "18", "-b:v", "0",
+               "-spatial-aq", "1", "-rc-lookahead", "20"]
+    if not info.deep_color and info.side <= 4096:  # шире H.264 на видеокарте не бывает
+        return ["-c:v", "h264_nvenc", *quality, "-profile:v", "high", "-pix_fmt", "nv12"]
+    depth = ["main10", "-pix_fmt", "p010le"] if info.deep_color else ["main", "-pix_fmt", "nv12"]
+    args = ["-c:v", "hevc_nvenc", *quality, "-profile:v", *depth]
+    return args + ["-tag:v", "hvc1"] if ext in (".mp4", ".mov", ".m4v") else args
+
+
+def gpu_trouble(errors):
+    """Почему видеокарта не взялась, по-человечески. Пусто, если NVIDIA в компьютере просто нет."""
+    need = re.search(r"minimum required Nvidia driver for nvenc is ([\d.]+)", errors)
+    if need:
+        return f"нужен драйвер NVIDIA {need[1]} или новее, обнови его"
+    if re.search(r"Cannot load (nvcuda|libcuda|nvEncodeAPI|libnvidia-encode)", errors):
+        return ""
+    if "OpenEncodeSessionEx failed" in errors:
+        return "она занята другой записью"
+    if "out of memory" in errors:
+        return "не хватило видеопамяти"
+    return (errors.strip().splitlines() or ["неизвестно почему"])[0][-150:]
+
+
+def _video_args(info, ext, gpu=False):
+    if gpu:
+        return _gpu_args(info, ext)
     if ext == ".webm":
         return ["-c:v", "libvpx-vp9", "-crf", "18", "-b:v", "0", "-row-mt", "1",
                 "-deadline", "good", "-cpu-used", "4"]
@@ -223,20 +261,20 @@ def _crop_filter(crop):
             f":iw*{x:.6f}:ih*{y:.6f}")
 
 
-def build_exact_command(info, start, end, tracks, crop, out):
+def build_exact_command(info, start, end, tracks, crop, out, gpu=False):
     """Один кусок точно по кадрам. crop — (x, y, w, h) в долях показанного кадра или None."""
     src_ext = os.path.splitext(info.path)[1].lower()
     ext = os.path.splitext(out)[1].lower()
     # Грубо встаём с запасом, а точное место отсчитываем уже по кадрам.
     coarse = max(0.0, start - 10)
     fine = max(0.0, start - coarse - 0.002)
-    cmd = _ffmpeg()
+    cmd = _ffmpeg() + _input_args(gpu)
     if coarse:
         cmd += ["-ss", f"{coarse:.6f}"]
     cmd += ["-i", info.path, "-map", "0:V:0"]
     for i in tracks:
         cmd += ["-map", f"0:a:{i}"]
-    cmd += ["-vf", _crop_filter(crop), "-fps_mode", "vfr", *_video_args(info, ext)]
+    cmd += ["-vf", _crop_filter(crop), "-fps_mode", "vfr", *_video_args(info, ext, gpu)]
     if ext == src_ext:
         cmd += ["-map", "0:s?", "-c:s", "copy", "-c:a", "copy", "-copypriorss", "0"]
     else:
@@ -254,7 +292,7 @@ def _tempo(rate):
     return ",".join([f"atempo={rate ** (1 / steps):.8f}"] * steps)
 
 
-def build_montage_command(info, pieces, tracks, crop, out):
+def build_montage_command(info, pieces, tracks, crop, out, gpu=False):
     """Несколько кусков с разной скоростью подряд, точно по кадрам."""
     ext = os.path.splitext(out)[1].lower()
     coarse = max(0.0, pieces[0][0] - 10)
@@ -275,14 +313,14 @@ def build_montage_command(info, pieces, tracks, crop, out):
     names = "".join(f"[s{t}]" for t in tracks)
     graph.append(f"{order}concat=n={n}:v=1:a={len(tracks)}[joined]{names}")
     graph.append(f"[joined]fps={info.rate}[video]")
-    cmd = _ffmpeg()
+    cmd = _ffmpeg() + _input_args(gpu)
     if coarse:
         cmd += ["-ss", f"{coarse:.6f}"]
     cmd += ["-t", f"{pieces[-1][1] - coarse + 1:.6f}", "-i", info.path,
             "-filter_complex", ";".join(graph), "-map", "[video]"]
     for t in tracks:
         cmd += ["-map", f"[s{t}]"]
-    cmd += [*_video_args(info, ext), *(_audio_args(ext) if tracks else []), out]
+    cmd += [*_video_args(info, ext, gpu), *(_audio_args(ext) if tracks else []), out]
     if sum(len(c) + 3 for c in cmd) > 31000:  # предел длины команды в Windows
         raise ValueError("Слишком много кусков за один раз, сохрани видео в два захода")
     return cmd
