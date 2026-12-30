@@ -1,11 +1,11 @@
 {
- "version": 6,
- "size": 104772847,
- "sha256": "03ab13cb0eafd223e464f1fc87285156f1c625e74caf758576959a2fcd477fb2",
+ "version": 7,
+ "size": 104773873,
+ "sha256": "5520f535ed03629f0033d8b4dad9296e2f63115026bff8141ac8ce66c8e39d24",
  "parts": [
-  "VideoCut-6.1",
-  "VideoCut-6.2",
-  "VideoCut-6.3"
+  "VideoCut-7.1",
+  "VideoCut-7.2",
+  "VideoCut-7.3"
  ],
- "news": "кольцо с процентами и сколько осталось, картинка больше не чернеет в конце видео"
+ "news": "монтаж на видеокарте NVIDIA вместо процессора"
 }
