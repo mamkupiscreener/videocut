@@ -103,12 +103,12 @@ def _header(reply, name):
 
 
 class Uploader(QObject):
-    """Очередь загрузок. Все видео отправляются с доступом «только для меня»."""
+    """Очередь загрузок. Доступ бывает private («только я») и unlisted («по ссылке»)."""
     progress = Signal(str, int)  # название, проценты
     part = Signal(float)  # то же точнее, от 0 до 1
     message = Signal(str)
-    done = Signal(str, str, str, str)  # название, ссылка, канал, доступ
-    failed = Signal(str, str, str, str)  # название, причина, файл, его временная папка
+    done = Signal(str, str, str, str, str)  # название, ссылка, канал, доступ, какой просили
+    failed = Signal(str, str, str, str, str)  # название, причина, файл, его временная папка, доступ
     signed = Signal(bool, str)
     changed = Signal()
 
@@ -250,10 +250,11 @@ class Uploader(QObject):
         self._next()
 
     # --- очередь ---
-    def add(self, path, title, folder=""):
+    def add(self, path, title, folder="", privacy="private"):
         """folder — временная папка с файлом: удалится, когда видео загрузится или его отменят."""
         title = title.replace("<", "").replace(">", "").strip()[:100] or "Видео"
-        self.queue.append({"path": path, "title": title, "folder": folder})
+        self.queue.append({"path": path, "title": title, "folder": folder,
+                           "privacy": "unlisted" if privacy == "unlisted" else "private"})
         self.changed.emit()
         self._next()
 
@@ -294,7 +295,7 @@ class Uploader(QObject):
     def _fail(self, reason):
         job = self.job
         self._finish()
-        self.failed.emit(job["title"], reason, job["path"], job["folder"])
+        self.failed.emit(job["title"], reason, job["path"], job["folder"], job["privacy"])
         self._next()
 
     def _next(self):
@@ -323,7 +324,7 @@ class Uploader(QObject):
                                 self._on_token)
         elif not job["url"]:
             meta = {"snippet": {"title": job["title"], "categoryId": "22"},
-                    "status": {"privacyStatus": "private"}}
+                    "status": {"privacyStatus": job["privacy"]}}
             self._send("POST", UPLOAD_URL + "?uploadType=resumable&part=snippet,status",
                        json.dumps(meta).encode(),
                        {"Authorization": f"Bearer {self.token}",
@@ -383,7 +384,7 @@ class Uploader(QObject):
             job = self.job
             self._finish()
             self.account.set(refresh_token="")
-            self.queue.appendleft({k: job[k] for k in ("path", "title", "folder")})
+            self.queue.appendleft({k: job[k] for k in ("path", "title", "folder", "privacy")})
             self.changed.emit()
             self.signed.emit(False, "Вход в YouTube устарел, войди ещё раз")
         else:
@@ -410,7 +411,7 @@ class Uploader(QObject):
             self._clean(job)
             self.done.emit(job["title"], f"https://youtu.be/{video}",
                            data.get("snippet", {}).get("channelTitle", ""),
-                           data.get("status", {}).get("privacyStatus", ""))
+                           data.get("status", {}).get("privacyStatus", ""), job["privacy"])
             self._next()
         elif status == 308:
             got = _header(reply, "range")  # bytes=0-12345

@@ -73,6 +73,13 @@ def label(text="", role=None):
     return w
 
 
+class Choice(QComboBox):
+    """Список, который не переключается случайно от колеса мыши."""
+
+    def wheelEvent(self, e):
+        e.ignore()
+
+
 def row(*items):
     """Строка из виджетов; None — растяжка, число — отступ."""
     box = QHBoxLayout()
@@ -330,7 +337,7 @@ class Window(QMainWindow):
         self.save_btn = self.button("Сохранить", self.save, "Ctrl+S. Ляжет рядом с исходником", "main")
         self.save_as_btn = self.button("Сохранить в…", self.save_as, "Выбрать папку")
         self.now_btn = self.button("Сразу на YouTube", self.upload_now,
-                                   "Смонтировать и выложить на твой канал с доступом только для тебя.\n"
+                                   "Смонтировать и выложить на твой канал. Кто увидит, решает список «Доступ».\n"
                                    "На компьютере готовый файл не останется", "tube")
         self.exact_check = QCheckBox("Точно по кадру")
         self.exact_check.setFocusPolicy(Qt.NoFocus)
@@ -343,11 +350,20 @@ class Window(QMainWindow):
 
         self.yt_check = QCheckBox("После сохранения залить и на YouTube")
         self.yt_check.setFocusPolicy(Qt.NoFocus)
-        self.yt_check.setToolTip("Файл останется на компьютере и сам загрузится на твой канал\n"
-                                 "с доступом только для тебя")
+        self.yt_check.setToolTip("Файл останется на компьютере и сам загрузится на твой канал.\n"
+                                 "Кто его там увидит, решает список «Доступ»")
         self.yt_check.setChecked(self.uploader.account.signed_in
                                  and bool(self.uploader.account.data.get("auto")))
         self.yt_check.clicked.connect(self.on_yt_check)
+        self.access = Choice()
+        self.access.setFocusPolicy(Qt.NoFocus)
+        self.access.setToolTip("Кто увидит видео на YouTube. «По ссылке»: в поиске и на канале его нет,\n"
+                               "но откроет любой, у кого есть ссылка")
+        self.access.addItem("Доступ: только я", "private")
+        self.access.addItem("Доступ: по ссылке", "unlisted")
+        self.access.setCurrentIndex(max(0, self.access.findData(self.settings.value("access", ""))))
+        self.access.activated.connect(
+            lambda: self.settings.setValue("access", self.access.currentData()))
         self.yt_btn = self.button("Настроить YouTube…", self.setup_youtube)
         self.yt_progress = QProgressBar()
         self.yt_progress.setFixedWidth(160)
@@ -377,7 +393,8 @@ class Window(QMainWindow):
         up.addWidget(self.yt_progress)
         up.addWidget(self.yt_copy)
         up.addWidget(self.yt_cancel)
-        return card(names, row(self.exact_check, 14, self.yt_check, self.yt_btn, None, self.result),
+        return card(names, row(self.exact_check, 14, self.yt_check, self.access, self.yt_btn, None,
+                                self.result),
                     self.yt_row)
 
     def _make_shortcuts(self):
@@ -920,6 +937,7 @@ class Window(QMainWindow):
         for w in [self.del_btn, self.normal_btn, self.only_btn] + self.speed_btns:
             w.setEnabled(free and sel is not None)
         self.exact_check.setEnabled(free and not p.forced())
+        self.access.setEnabled(not busy)
         self.undo_btn.setEnabled(free and bool(self.undo))
         self.open_btn.setEnabled(not busy)
         self.replay_btn.setEnabled(not busy)
@@ -1002,27 +1020,32 @@ class Window(QMainWindow):
         more = f" (ещё в очереди: {len(self.uploader.queue)})" if self.uploader.queue else ""
         self.yt_say(f"Гружу на YouTube: {html.escape(title)}{more}")
 
-    def on_yt_done(self, title, url, channel, privacy):
+    def on_yt_done(self, title, url, channel, privacy, asked):
         where = f" на канал «{html.escape(channel)}»" if channel else ""
         self.yt_url = url
         self.copied("Скопировать ссылку")
         link = f'<a href="{url}">{html.escape(title)}</a>'
-        self.yt_say(f"Залито{where}: {link}")
+        who = {"private": "Доступ только для тебя",
+               "unlisted": "Доступ по ссылке: откроет любой, у кого она есть"}.get(privacy, "")
+        self.yt_say(f"Залито{where}: {link}" + (". Доступ по ссылке" if privacy == "unlisted" else ""))
         self.status.setText("")  # там было «программу пока не закрывай»
         if self.work_open and not self.proc and not self.uploader.queue:
             self.open_work("Готово, видео на YouTube")
-            self.work.finish("Готово, видео на YouTube", f"{link}<br>Доступ только для тебя"
-                             if privacy == "private" else link)
+            self.work.finish("Готово, видео на YouTube", f"{link}<br>{who}" if who else link)
             self.copy_btn.setVisible(True)
             self.cancel_btn.setVisible(False)
             self.hide_btn.setText("Вернуться к видео")
         self.show_yt_row()
-        if privacy != "private":
-            QMessageBox.warning(self, "Проверь доступ", "YouTube не подтвердил, что видео "
-                                f"доступно только тебе (ответ: {privacy or 'пусто'}). "
-                                f"Проверь его в Студии: {url}")
+        if asked == "unlisted" and privacy == "private":
+            QMessageBox.warning(self, "YouTube закрыл видео", "Просили доступ по ссылке, но YouTube "
+                                "оставил видео закрытым, пока оно откроется только у тебя. "
+                                f"Попробуй поменять доступ в YouTube Студии: {url}")
+        elif privacy != asked:
+            want = "доступно по ссылке" if asked == "unlisted" else "доступно только тебе"
+            QMessageBox.warning(self, "Проверь доступ", f"YouTube не подтвердил, что видео {want} "
+                                f"(ответ: {privacy or 'пусто'}). Проверь его в Студии: {url}")
 
-    def on_yt_failed(self, title, reason, path, folder):
+    def on_yt_failed(self, title, reason, path, folder, privacy):
         self.yt_say("")
         self.on_yt_changed()
         self.close_work()
@@ -1033,7 +1056,7 @@ class Window(QMainWindow):
         while True:
             choice = self.ask_failed(title, reason)
             if choice == "again":
-                self.begin_upload(path, title, folder)
+                self.begin_upload(path, title, folder, privacy)
                 return
             if choice == "keep":
                 start = os.path.dirname(self.info.path) if self.info else ""
@@ -1062,10 +1085,10 @@ class Window(QMainWindow):
         box.exec()
         return buttons.get(box.clickedButton(), "again")
 
-    def begin_upload(self, path, title, folder=""):
+    def begin_upload(self, path, title, folder="", privacy=""):
         self.shown_job = None
         self.open_work("Выкладываю на YouTube", "Шаг 2 из 2")
-        self.uploader.add(path, title, folder)
+        self.uploader.add(path, title, folder, privacy or self.access.currentData())
 
     def cancel_upload(self):
         if self.uploader.temporary() and QMessageBox.question(
@@ -1328,7 +1351,8 @@ class Window(QMainWindow):
         except OSError as e:
             ok, self.errors = False, str(e)
         if ok and self.direct:
-            self.status.setText("Смонтировал и выкладываю на YouTube, доступ только для тебя. "
+            who = "по ссылке" if self.access.currentData() == "unlisted" else "только для тебя"
+            self.status.setText(f"Смонтировал и выкладываю на YouTube, доступ {who}. "
                                 "Программу пока не закрывай")
             folder, self.direct = self.direct, None
             self.begin_upload(self.out, self.title, folder)
