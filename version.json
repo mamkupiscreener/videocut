@@ -1,11 +1,11 @@
 {
- "version": 7,
- "size": 104773873,
- "sha256": "5520f535ed03629f0033d8b4dad9296e2f63115026bff8141ac8ce66c8e39d24",
+ "version": 8,
+ "size": 104774534,
+ "sha256": "e1078abc5f42d0c104f29510d05d71dc4f9fc528fa7d3b00bb786815ae8ea697",
  "parts": [
-  "VideoCut-7.1",
-  "VideoCut-7.2",
-  "VideoCut-7.3"
+  "VideoCut-8.1",
+  "VideoCut-8.2",
+  "VideoCut-8.3"
  ],
- "news": "монтаж на видеокарте NVIDIA вместо процессора"
+ "news": "кнопка «Скопировать ссылку» после загрузки на YouTube"
 }
