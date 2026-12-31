@@ -1,11 +1,11 @@
 {
- "version": 8,
- "size": 104774534,
- "sha256": "e1078abc5f42d0c104f29510d05d71dc4f9fc528fa7d3b00bb786815ae8ea697",
+ "version": 9,
+ "size": 104777003,
+ "sha256": "052f9df2e85a37bddd9ca7e1af62fbc9b9b6944f269f99b18d7669b565ee89fe",
  "parts": [
-  "VideoCut-8.1",
-  "VideoCut-8.2",
-  "VideoCut-8.3"
+  "VideoCut-9.1",
+  "VideoCut-9.2",
+  "VideoCut-9.3"
  ],
- "news": "кнопка «Скопировать ссылку» после загрузки на YouTube"
+ "news": "выбор доступа на YouTube: только я или по ссылке"
 }
