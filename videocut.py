@@ -117,6 +117,7 @@ class Window(QMainWindow):
         self.free_zone = None  # вырезанное место, которое попросили проиграть
         self.at_end = False
         self.work_open = False  # показан экран с кольцом вместо видео
+        self.yt_url = ""  # ссылка на последнее залитое видео
         self.shown_job = None  # какая загрузка на нём сейчас
         self.stumbles = []  # когда плеер спотыкался о файл
         self.peek = False  # показан кадр чуть раньше, чем стоит ползунок: на его месте битое
@@ -190,7 +191,12 @@ class Window(QMainWindow):
         self.cancel_btn = self.button("Отмена", self.cancel_work)
         self.hide_btn = self.button("Свернуть", self.close_work,
                                     "Загрузка продолжится, а ты можешь монтировать дальше")
-        self.work = WorkView(self.cancel_btn, self.hide_btn)
+        self.copy_btn = self.button("Скопировать ссылку", self.copy_link, role="main")
+        self.copy_timer = QTimer(self)  # надпись «Скопировано» повисит и вернётся
+        self.copy_timer.setSingleShot(True)
+        self.copy_timer.setInterval(2000)
+        self.copy_timer.timeout.connect(lambda: self.copied("Скопировать ссылку"))
+        self.work = WorkView(self.copy_btn, self.cancel_btn, self.hide_btn)
         for w in (self.empty, self.video, self.crop_view, self.work):
             self.screen.addWidget(w)
 
@@ -346,6 +352,8 @@ class Window(QMainWindow):
         self.yt_progress = QProgressBar()
         self.yt_progress.setFixedWidth(160)
         self.yt_cancel = self.button("Отменить загрузку", self.cancel_upload)
+        self.yt_copy = self.button("Скопировать ссылку", self.copy_link)
+        self.yt_copy.setVisible(False)
         self.yt_label = QLabel()
         self.yt_label.setOpenExternalLinks(True)
         self.yt_label.setTextFormat(Qt.RichText)
@@ -367,6 +375,7 @@ class Window(QMainWindow):
         up.setContentsMargins(0, 0, 0, 0)
         up.addWidget(self.yt_label, 1)
         up.addWidget(self.yt_progress)
+        up.addWidget(self.yt_copy)
         up.addWidget(self.yt_cancel)
         return card(names, row(self.exact_check, 14, self.yt_check, self.yt_btn, None, self.result),
                     self.yt_row)
@@ -920,6 +929,7 @@ class Window(QMainWindow):
     def open_work(self, title, step="", can_hide=True):
         self.work_open = True
         self.work.start(title, step)
+        self.copy_btn.setVisible(False)
         self.cancel_btn.setVisible(True)
         self.hide_btn.setVisible(can_hide)
         self.hide_btn.setText("Свернуть")
@@ -955,7 +965,7 @@ class Window(QMainWindow):
         self.yt_progress.setVisible(up.job is not None)
         self.yt_cancel.setVisible(up.busy())
         if not up.busy() and "<a" not in self.yt_label.text():
-            self.yt_label.setText("")
+            self.yt_say("")
         if up.job is None:
             self.shown_job = None
         self.show_yt_row()
@@ -965,8 +975,21 @@ class Window(QMainWindow):
         self.yt_row.setVisible(not self.work_open
                                and (self.uploader.busy() or bool(self.yt_label.text())))
 
-    def on_yt_message(self, text):
+    def yt_say(self, text):
         self.yt_label.setText(text)
+        self.yt_copy.setVisible("<a" in text)
+
+    def copy_link(self):
+        QApplication.clipboard().setText(self.yt_url)
+        self.copied("Скопировано")
+        self.copy_timer.start()
+
+    def copied(self, text):
+        for button in (self.copy_btn, self.yt_copy):
+            button.setText(text)
+
+    def on_yt_message(self, text):
+        self.yt_say(text)
         if self.work_open and not self.proc:
             self.work.say(text[:1].lower() + text[1:])
 
@@ -977,17 +1000,20 @@ class Window(QMainWindow):
                 self.open_work("Выкладываю на YouTube", "Шаг 2 из 2")
         self.yt_progress.setValue(percent)
         more = f" (ещё в очереди: {len(self.uploader.queue)})" if self.uploader.queue else ""
-        self.yt_label.setText(f"Гружу на YouTube: {html.escape(title)}{more}")
+        self.yt_say(f"Гружу на YouTube: {html.escape(title)}{more}")
 
     def on_yt_done(self, title, url, channel, privacy):
         where = f" на канал «{html.escape(channel)}»" if channel else ""
+        self.yt_url = url
+        self.copied("Скопировать ссылку")
         link = f'<a href="{url}">{html.escape(title)}</a>'
-        self.yt_label.setText(f"Залито{where}: {link}")
+        self.yt_say(f"Залито{where}: {link}")
         self.status.setText("")  # там было «программу пока не закрывай»
         if self.work_open and not self.proc and not self.uploader.queue:
             self.open_work("Готово, видео на YouTube")
             self.work.finish("Готово, видео на YouTube", f"{link}<br>Доступ только для тебя"
                              if privacy == "private" else link)
+            self.copy_btn.setVisible(True)
             self.cancel_btn.setVisible(False)
             self.hide_btn.setText("Вернуться к видео")
         self.show_yt_row()
@@ -997,7 +1023,7 @@ class Window(QMainWindow):
                                 f"Проверь его в Студии: {url}")
 
     def on_yt_failed(self, title, reason, path, folder):
-        self.yt_label.setText("")
+        self.yt_say("")
         self.on_yt_changed()
         self.close_work()
         if not folder:
@@ -1084,7 +1110,7 @@ class Window(QMainWindow):
 
     def on_yt_signed(self, ok, reason):
         if not ok and QApplication.activeModalWidget() is None:
-            self.yt_label.setText(f"{reason}: кнопка «Настроить YouTube…»")
+            self.yt_say(f"{reason}: кнопка «Настроить YouTube…»")
             self.close_work()
             self.show_yt_row()
 
